@@ -1,0 +1,10 @@
+# The DGL wheels on PyPI only work with specific PyTorch versions (2.1.0 - 2.2.1 on both Linux and Windows)
+torch>=2.1,<=2.2.1
+dgl
+torchdata<0.8   # newer releases need a newer torch or drop torchdata.datapipes (used by dgl)
+packaging       # imported by dgl but not declared as a dependency
+rdkit
+numpy<2
+pandas
+scikit-learn
+tqdm

@@ -1,0 +1,47 @@
+\documentclass{article}
+%
+\usepackage{graphicx} % Required for inserting images
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[hidelinks]{hyperref} % Clickable citations and URLs
+%
+\title{GNN for Molecular Odor Prediction\\[0.5em]
+  \large Assignment for the PhD Course in Advanced Machine Learning}
+\author{Francesco De Luca}
+\date{September 2025}
+%
+\begin{document}
+%
+\maketitle
+%
+\section{Problem definition}
+The perception of olfaction is vital for human sensory experience, yet one of the key challenges in neuroscience is to comprehend the delicate and evasive connection between a stimulus's physical properties and its perceptual properties. For vision and hearing, this connection is well established, but quantitative mapping from molecular shape to smell remains a formidable challenge.
+
+This perception is itself multi-scale and complex and depends on factors ranging from atomic-level bond properties to three-dimensional molecular shape and electronic interactions. Furthermore, naturally occurring odorants are generally mixture olfactory stimuli, whose representations are fairly unmapped.
+
+Despite these difficulties, molecular structure-odor correlations are valuable to know. They affect consumer experience and product perception. For personalized medicine, odor prediction would enable the tailoring of custom fragrances based on a person's health and wellness needs. Finally, a rankable, optimizable, searchable digital equivalent of scent space can revolutionize many areas, ranging from the identification of new mosquito repellents and more efficient agronomy methods to accelerating the development of new fragrance and taste molecules, illustrating the extensive impact of AI on biotechnology, medicine, and ecology.
+
+\section{Solution}
+
+Traditional approaches to mapping molecular structure to odor perception have primarily relied on expert-crafted molecular features or fingerprints, which encode specific chemical properties like functional groups or topological structures into fixed-length vectors. While intuitive, these hand-engineered representations often fail to capture the complex, multi-scale nature of olfactory stimuli, as they are not sufficiently expressive for the task. The first wave of deep learning solutions attempted to overcome this by using Dense Neural Network, convolutional neural networks (CNNs) that treated molecular structures as images or by using sequence-based models like recurrent neural networks (RNNs) on text-based representations (e.g., SMILES strings)~\cite{qiu2020modeling,Chacko2020,Sharma2021}.
+
+Although these methods showed promise, they struggled to natively represent the fundamental graph structure of a molecule, where atoms are nodes and bonds are edges. 
+
+This limitation is directly addressed by modern graph neural networks (GNNs), which have emerged as the most natural and powerful solution~\cite{xie2025multihierarchicalfinegrainedfeaturemapping,xie2025molecularodorpredictionbased,tom2025moleculesmixtureslearningrepresentations}. GNNs operate directly on the molecular graph, enabling them to learn rich, hierarchical representations by propagating and transforming information between connected atoms, thereby effectively capturing the atomic, bond, and overall topological features that are critical for predicting olfactory properties.
+
+In the presented experiments, the \textit{Multi-Labelled SMILES Odors dataset}~\cite{Barsainyan2023} has been considered. This dataset comprises molecular structures represented as SMILES (Simplified Molecular Input Line Entry System) strings, each annotated with multi-label binary classifications for a vocabulary of 138 distinct odor descriptors.
+
+The proposed methodology for odor property prediction consists of two primary phases:
+\begin{itemize}
+\item \textbf{Molecular Graph Construction:} Converting each SMILES string into a molecular graph representation, where atoms are represented as nodes and chemical bonds are represented as edges. This graph structure inherently captures the topological and relational information critical to a molecule's properties.
+\item \textbf{Graph Neural Network (GNN) Classification:} Employing a Graph Neural Network (GNN) to learn rich, hierarchical representations directly from the molecular graph. The model is trained to perform multi-label classification, predicting the presence or absence of each of the 138 odor descriptors for a given input molecule.
+\end{itemize}
+
+Results are reported in the notebook.
+
+
+
+\bibliographystyle{splncs04}
+\bibliography{bibliography}
+%
+\end{document}

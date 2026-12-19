@@ -1,0 +1,24 @@
+# IDE
+.idea/
+.vscode/
+exportToHTML/
+
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Dataset (download it from Kaggle, see README)
+data/
+
+# LaTeX build files
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
