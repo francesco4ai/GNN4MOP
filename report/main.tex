@@ -17,9 +17,9 @@
 \section{Problem definition}
 The perception of olfaction is vital for human sensory experience, yet one of the key challenges in neuroscience is to comprehend the delicate and evasive connection between a stimulus's physical properties and its perceptual properties. For vision and hearing, this connection is well established, but quantitative mapping from molecular shape to smell remains a formidable challenge.
 
-This perception is itself multi-scale and complex and depends on factors ranging from atomic-level bond properties to three-dimensional molecular shape and electronic interactions. Furthermore, naturally occurring odorants are generally mixture olfactory stimuli, whose representations are fairly unmapped.
+This perception is itself multi-scale and complex and depends on factors ranging from atomic-level bond properties to three-dimensional molecular shape and electronic interactions. Furthermore, naturally occurring odorants are generally mixtures of olfactory stimuli, whose representations are fairly unmapped.
 
-Despite these difficulties, molecular structure-odor correlations are valuable to know. They affect consumer experience and product perception. For personalized medicine, odor prediction would enable the tailoring of custom fragrances based on a person's health and wellness needs. Finally, a rankable, optimizable, searchable digital equivalent of scent space can revolutionize many areas, ranging from the identification of new mosquito repellents and more efficient agronomy methods to accelerating the development of new fragrance and taste molecules, illustrating the extensive impact of AI on biotechnology, medicine, and ecology.
+Despite these difficulties, molecular structure-odor correlations are valuable to know. They affect consumer experience and product perception. For personalized medicine, odor prediction would enable the tailoring of custom fragrances based on a person's health and wellness needs. Finally, a rankable, optimizable, searchable digital equivalent of scent space can revolutionize many areas, from identifying new mosquito repellents and more efficient agronomy methods to accelerating the development of new fragrance and taste molecules, illustrating AI's extensive impact on biotechnology, medicine, and ecology.
 
 \section{Solution}
 
@@ -37,8 +37,43 @@ The proposed methodology for odor property prediction consists of two primary ph
 \item \textbf{Graph Neural Network (GNN) Classification:} Employing a Graph Neural Network (GNN) to learn rich, hierarchical representations directly from the molecular graph. The model is trained to perform multi-label classification, predicting the presence or absence of each of the 138 odor descriptors for a given input molecule.
 \end{itemize}
 
-Results are reported in the notebook.
+\section{Experiments}
 
+\paragraph{Data.}
+Each SMILES string is parsed with RDKit and converted into a graph in which every bond is represented by two directed edges. Nodes carry 36 atom features (one-hot encodings of atom type, degree, chirality, number of attached hydrogens, hybridization and formal charge, plus aromaticity and ring-membership flags) and edges carry 7 bond features (one-hot bond type plus ring-membership and conjugation flags). The 11 molecules without any bond (single atoms, ions and salts such as \texttt{[He]} or \texttt{[Cl-].[K+]}) are discarded, leaving 4{,}972 graphs. For simplicity, the experiments consider the first 32 of the 138 odor descriptors in alphabetical order (from \textit{alcoholic} to \textit{clean}). The molecules are randomly split into a training (80\%, 3{,}978 molecules), a validation (10\%, 497) and a test set (10\%, 497). The labels are very sparse: only 2.4\% of the molecule--descriptor pairs are positive, and half of the descriptors have fewer than ten positive molecules in the test set (\textit{celery} has none).
+
+\paragraph{Model.}
+The atom and bond features are projected to 32 dimensions and processed by four single-head graph attention layers with 64, 128, 256 and 256 output units, residual connections and ReLU activations between layers. In the original GAT layer~\cite{velickovic2018graph}, the attention coefficients and the messages exchanged between two atoms depend only on the atom features; the edge-featured variant used here~\cite{monninger2023scene} also feeds them the projected bond features, so that, for instance, a single, a double and an aromatic bond between the same atoms are treated differently. Dropout 0.1 is applied to the features and to the attention coefficients. The node embeddings are averaged into a graph embedding, which a two-layer MLP (256 hidden units, dropout 0.2) maps to 32 outputs, one per descriptor, turned into probabilities by a sigmoid. The model has 317{,}888 trainable parameters.
+
+\paragraph{Training and decision thresholds.}
+The model is trained with Adam (learning rate $10^{-3}$, batch size 32) to minimize the binary cross-entropy. After each epoch, the macro-averaged average precision (the area under the precision--recall curve) is computed on the validation set; training stops after 40 epochs without improvement (at most 300 epochs) and the weights of the best epoch are restored. Average precision is preferred to the ROC-AUC because it focuses on the rare positive labels: in preliminary runs, the validation ROC-AUC peaked after 25--50 epochs, while the validation average precision kept improving until epochs 80--100. Since most descriptors are rare, their predicted probabilities seldom exceed 0.5: besides the default threshold of 0.5, each descriptor therefore gets its own decision threshold, chosen in $\{0.05, 0.10, \dots, 0.95\}$ to maximize its F1 score on the validation set.
+
+\paragraph{Results.}
+Training stopped at epoch 125, and the weights of epoch 85 were restored. Table~\ref{tab:results} reports the resulting metrics on the test set.
+
+\begin{table}[ht]
+\centering
+\caption{Test-set results (497 molecules, 32 odor descriptors). All metrics except the Hamming loss are macro-averaged over the descriptors; ROC-AUC and average precision do not depend on the decision threshold.}
+\label{tab:results}
+\begin{tabular}{lcc}
+\hline
+Metric & Threshold 0.5 & Tuned thresholds \\
+\hline
+Hamming loss ($\downarrow$) & 0.0230 & 0.0300 \\
+F1 score ($\uparrow$) & 0.2143 & 0.3028 \\
+Precision ($\uparrow$) & 0.3328 & 0.3275 \\
+Recall ($\uparrow$) & 0.1763 & 0.3388 \\
+ROC-AUC ($\uparrow$) & \multicolumn{2}{c}{0.8881} \\
+Average precision ($\uparrow$) & \multicolumn{2}{c}{0.3424} \\
+\hline
+\end{tabular}
+\end{table}
+
+The ROC-AUC of 0.89 shows that the model ranks the molecules well for most descriptors, but turning these scores into decisions is hard because positives are rare. With the default threshold, the model is conservative (precision 0.33, recall 0.18); the per-descriptor thresholds almost double the recall at the same precision and raise the macro F1 score from 0.21 to 0.30, at the price of a slightly higher Hamming loss. The Hamming loss itself is not very informative here: a classifier that never predicts any odor would reach 0.023 on the test set.
+
+These results are the outcome of a few changes with respect to the first version of this work, which split the molecules by their order in the file (first 90\% for training, last 10\% for testing), trained a GAT without bond features for 500 epochs without any validation, and reached a macro F1 score of only 0.107 at threshold 0.5. First, the order of the file made the label distributions of the two sets differ (2.5\% vs.\ 1.3\% positive pairs) and left three descriptors without positive test molecules, which a random split avoids. Second, the validation scores saturate after a few tens of epochs while the training loss keeps decreasing, so long training only overfits; early stopping prevents this. Third, the per-descriptor thresholds discussed above. Finally, the richer atom features and the bond features help: with the same split and training protocol, the GAT of the first version (22 atom features, no bond features) reaches a macro F1 score of 0.180 at threshold 0.5 and 0.269 with tuned thresholds, and an average precision of 0.312.
+
+Since the test set is small and many descriptors have only a handful of positive molecules, differences of a few hundredths should be taken with care: in preliminary runs with three different random initializations, the tuned macro F1 score of the model ranged from 0.285 to 0.316. Natural extensions are the prediction of all 138 descriptors, which would let the model share information across related odors, multi-head attention, and pre-training on larger unlabeled molecular datasets.
 
 
 \bibliographystyle{splncs04}

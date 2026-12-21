@@ -2,10 +2,11 @@
 
 - Featurization: SMILES string -> DGL graph (atoms are nodes, bonds are edges)
 - MoleculeDataset: (graph, labels) pairs for the DGL GraphDataLoader
-- GNNGraphClassifier: GAT-based multi-label graph classifier
-- train / evaluate: training loop and multi-label metrics
+- GNNGraphClassifier: multi-label graph classifier with edge-aware graph attention layers
+- train / predict / tune_thresholds / evaluate: training with early stopping and multi-label metrics
 """
 
+import copy
 import os
 import random
 
@@ -18,7 +19,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from rdkit import Chem
-from sklearn.metrics import f1_score, hamming_loss, precision_score, recall_score
+from sklearn.metrics import (average_precision_score, f1_score, hamming_loss, precision_score, recall_score,
+                             roc_auc_score)
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
@@ -40,6 +42,14 @@ def set_seed(seed):
 ATOM_TYPES = ["C", "N", "O", "S", "P", "F", "Cl", "Br", "I", "Dy", "Unknown"]
 ATOM_DEGREES = [0, 1, 2, 3, 4, "MoreThanFour"]
 CHIRAL_TAGS = ["CHI_UNSPECIFIED", "CHI_TETRAHEDRAL_CW", "CHI_TETRAHEDRAL_CCW", "CHI_OTHER"]
+NUM_HYDROGENS = [0, 1, 2, 3, "MoreThanThree"]
+HYBRIDIZATIONS = [
+    Chem.rdchem.HybridizationType.SP,
+    Chem.rdchem.HybridizationType.SP2,
+    Chem.rdchem.HybridizationType.SP3,
+    "Other",
+]
+FORMAL_CHARGES = [-1, 0, 1, "Other"]
 BOND_TYPES = [
     Chem.rdchem.BondType.SINGLE,
     Chem.rdchem.BondType.DOUBLE,
@@ -56,21 +66,29 @@ def one_hot_encoding(x, permitted_list):
     return [int(x == s) for s in permitted_list]
 
 
-def get_atom_features(atom, use_chirality=True):
-    """Atom type (11) + degree (6) + in-ring flag (1) + chirality (4) = 22 features."""
+def get_atom_features(atom):
+    """36 features: atom type (11), degree (6), in-ring flag (1), chirality (4),
+    number of hydrogens (5), hybridization (4), aromatic flag (1), formal charge (4)."""
     features = (
         one_hot_encoding(atom.GetSymbol(), ATOM_TYPES)
         + one_hot_encoding(atom.GetDegree(), ATOM_DEGREES)
         + [int(atom.IsInRing())]
+        + one_hot_encoding(str(atom.GetChiralTag()), CHIRAL_TAGS)
+        + one_hot_encoding(atom.GetTotalNumHs(), NUM_HYDROGENS)
+        + one_hot_encoding(atom.GetHybridization(), HYBRIDIZATIONS)
+        + [int(atom.GetIsAromatic())]
+        + one_hot_encoding(atom.GetFormalCharge(), FORMAL_CHARGES)
     )
-    if use_chirality:
-        features += one_hot_encoding(str(atom.GetChiralTag()), CHIRAL_TAGS)
     return np.array(features, dtype=np.float32)
 
 
 def get_bond_features(bond):
-    """Bond type (5) + in-ring flag (1) = 6 features."""
-    features = one_hot_encoding(bond.GetBondType(), BOND_TYPES) + [int(bond.IsInRing())]
+    """7 features: bond type (5), in-ring flag (1), conjugated flag (1)."""
+    features = (
+        one_hot_encoding(bond.GetBondType(), BOND_TYPES)
+        + [int(bond.IsInRing())]
+        + [int(bond.GetIsConjugated())]
+    )
     return np.array(features, dtype=np.float32)
 
 
@@ -136,9 +154,11 @@ class MoleculeDataset(Dataset):
 class GNNGraphClassifier(nn.Module):
     """Multi-label graph classifier.
 
-    Node features are projected to hidden_dim, refined by 4 GAT layers
-    (widths hidden_dim * 2, * 4, * 8, then out_dim), averaged over the nodes
-    of each graph and fed to an MLP with one sigmoid output per odor label.
+    Atom and bond features are projected to hidden_dim and refined by 4 edge-aware
+    graph attention layers (widths hidden_dim * 2, * 4, * 8, then out_dim), in which
+    the bond features contribute to both the attention scores and the messages.
+    The node embeddings are averaged over each graph and fed to an MLP with one
+    output (logit) per odor label.
     """
 
     def __init__(self, node_features, edge_features, hidden_dim, out_dim, num_classes):
@@ -148,12 +168,13 @@ class GNNGraphClassifier(nn.Module):
         self.node_proj = nn.Linear(node_features, hidden_dim)
         self.edge_proj = nn.Linear(edge_features, hidden_dim)
 
-        # Graph attention layers (single head, with residual connections)
+        # Graph attention layers with edge features (single head, with residual connections).
+        # EdgeGATConv(in_feats, edge_feats, out_feats, ...)
         gat = dict(num_heads=1, feat_drop=0.1, attn_drop=0.1, residual=True, allow_zero_in_degree=True)
-        self.conv1 = dglnn.GATConv(hidden_dim, hidden_dim * 2, **gat)
-        self.conv2 = dglnn.GATConv(hidden_dim * 2, hidden_dim * 4, **gat)
-        self.conv3 = dglnn.GATConv(hidden_dim * 4, hidden_dim * 8, **gat)
-        self.conv4 = dglnn.GATConv(hidden_dim * 8, out_dim, **gat)
+        self.conv1 = dglnn.EdgeGATConv(hidden_dim, hidden_dim, hidden_dim * 2, **gat)
+        self.conv2 = dglnn.EdgeGATConv(hidden_dim * 2, hidden_dim, hidden_dim * 4, **gat)
+        self.conv3 = dglnn.EdgeGATConv(hidden_dim * 4, hidden_dim, hidden_dim * 8, **gat)
+        self.conv4 = dglnn.EdgeGATConv(hidden_dim * 8, hidden_dim, out_dim, **gat)
 
         # Graph-level readout: mean of the node embeddings
         self.pool = dglnn.AvgPooling()
@@ -167,58 +188,115 @@ class GNNGraphClassifier(nn.Module):
 
     def forward(self, g, node_feats, edge_feats):
         h = self.node_proj(node_feats)
-        # Note: GATConv does not take edge features, so 'ef' is not used by the convolutions
-        g.edata["ef"] = self.edge_proj(edge_feats)
+        e = self.edge_proj(edge_feats)
 
         # squeeze(1) removes the attention-head dimension (num_heads=1)
-        h = F.relu(self.conv1(g, h).squeeze(1))
-        h = F.relu(self.conv2(g, h).squeeze(1))
-        h = F.relu(self.conv3(g, h).squeeze(1))
-        h = self.conv4(g, h).squeeze(1)
+        h = F.relu(self.conv1(g, h, e).squeeze(1))
+        h = F.relu(self.conv2(g, h, e).squeeze(1))
+        h = F.relu(self.conv3(g, h, e).squeeze(1))
+        h = self.conv4(g, h, e).squeeze(1)
 
         hg = self.pool(g, h)
-        # Sigmoid (not softmax): each odor label is an independent binary prediction
-        return torch.sigmoid(self.classifier(hg))
+        # Logits: each odor label is an independent binary prediction, so a sigmoid
+        # (not a softmax) turns them into probabilities, inside the loss and in predict()
+        return self.classifier(hg)
 
 
 # ---------------------------------------------------------------------------
 # Training and evaluation
 # ---------------------------------------------------------------------------
 
-def train(model, loader, optimizer, criterion, epochs):
-    """Train the model and return the average loss of each epoch."""
-    model.train()
+@torch.no_grad()
+def predict(model, loader):
+    """Return the true labels and the predicted probabilities as numpy arrays."""
+    model.eval()
+    all_labels, all_probs = [], []
+    for graphs, labels in loader:
+        logits = model(graphs, graphs.ndata["feat"], graphs.edata["edge_attr"])
+        all_probs.append(torch.sigmoid(logits).cpu().numpy())
+        all_labels.append(labels.cpu().numpy())
+    return np.vstack(all_labels), np.vstack(all_probs)
+
+
+def _labels_with_both_classes(y_true):
+    """Ranking metrics are undefined for labels without positive (or negative) examples."""
+    return [j for j in range(y_true.shape[1]) if 0 < y_true[:, j].sum() < len(y_true)]
+
+
+def macro_roc_auc(y_true, probs):
+    """ROC-AUC averaged over the labels."""
+    valid = _labels_with_both_classes(y_true)
+    return roc_auc_score(y_true[:, valid], probs[:, valid], average="macro")
+
+
+def macro_average_precision(y_true, probs):
+    """Average precision (area under the precision-recall curve) averaged over the labels."""
+    valid = _labels_with_both_classes(y_true)
+    return average_precision_score(y_true[:, valid], probs[:, valid], average="macro")
+
+
+def train(model, train_loader, val_loader, optimizer, criterion, max_epochs, patience):
+    """Train with early stopping on the validation set.
+
+    After each epoch the macro average precision is computed on the validation set; it focuses
+    on the (rare) positive labels, unlike accuracy-like metrics or ROC-AUC. Training stops when
+    it has not improved for `patience` epochs and the weights of the best epoch are restored.
+    Returns the per-epoch training loss and validation average precision.
+    """
     history = []
-    progress = tqdm(range(epochs), desc="Training", unit="epoch")
-    for _ in progress:
+    best_ap, best_epoch, best_state = -1.0, 0, None
+    progress = tqdm(range(1, max_epochs + 1), desc="Training", unit="epoch")
+    for epoch in progress:
+        model.train()
         total_loss = 0.0
-        for graphs, labels in loader:
+        for graphs, labels in train_loader:
             optimizer.zero_grad()
-            preds = model(graphs, graphs.ndata["feat"], graphs.edata["edge_attr"])
-            loss = criterion(preds, labels)
+            logits = model(graphs, graphs.ndata["feat"], graphs.edata["edge_attr"])
+            loss = criterion(logits, labels)
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
 
-        history.append(total_loss / len(loader))
-        progress.set_postfix(avg_loss=f"{history[-1]:.4f}")
+        val_ap = macro_average_precision(*predict(model, val_loader))
+        history.append({"train_loss": total_loss / len(train_loader), "val_average_precision": val_ap})
+        progress.set_postfix(loss=f"{history[-1]['train_loss']:.4f}", val_ap=f"{val_ap:.4f}")
+
+        if val_ap > best_ap:
+            best_ap, best_epoch, best_state = val_ap, epoch, copy.deepcopy(model.state_dict())
+        elif epoch - best_epoch >= patience:
+            break
+
+    model.load_state_dict(best_state)
+    print(f"Best epoch: {best_epoch} (validation average precision {best_ap:.4f})")
     return history
 
 
-@torch.no_grad()
-def evaluate(model, loader, threshold=0.5):
-    """Compute multi-label metrics (macro-averaged over the labels) on a data loader."""
-    model.eval()
-    all_preds, all_labels = [], []
-    for graphs, labels in loader:
-        probs = model(graphs, graphs.ndata["feat"], graphs.edata["edge_attr"])
-        all_preds.append((probs.cpu().numpy() > threshold).astype(int))
-        all_labels.append(labels.cpu().numpy())
+def tune_thresholds(y_true, probs, grid=np.arange(0.05, 0.96, 0.05)):
+    """For each label, pick the decision threshold that maximizes its F1 score.
 
-    y_pred, y_true = np.vstack(all_preds), np.vstack(all_labels)
+    Meant to be run on the validation set: rare labels rarely reach a probability of 0.5,
+    so a fixed threshold would almost never predict them. Labels without positive
+    examples keep the default threshold of 0.5.
+    """
+    thresholds = np.full(y_true.shape[1], 0.5)
+    for j in range(y_true.shape[1]):
+        if y_true[:, j].sum() > 0:
+            scores = [f1_score(y_true[:, j], probs[:, j] > t, zero_division=0) for t in grid]
+            thresholds[j] = grid[int(np.argmax(scores))]
+    return thresholds
+
+
+def evaluate(y_true, probs, thresholds=0.5):
+    """Multi-label metrics, all macro-averaged over the labels except the Hamming loss.
+
+    `thresholds` is a single value or one value per label.
+    """
+    y_pred = (probs > thresholds).astype(int)
     return {
         "Hamming Loss (↓)": hamming_loss(y_true, y_pred),
         "F1 Score (↑)": f1_score(y_true, y_pred, average="macro", zero_division=0),
         "Precision (↑)": precision_score(y_true, y_pred, average="macro", zero_division=0),
         "Recall (↑)": recall_score(y_true, y_pred, average="macro", zero_division=0),
+        "ROC-AUC (↑)": macro_roc_auc(y_true, probs),
+        "Average Precision (↑)": macro_average_precision(y_true, probs),
     }

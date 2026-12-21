@@ -1,7 +1,6 @@
 # IDE
 .idea/
 .vscode/
-exportToHTML/
 
 # Python
 __pycache__/
@@ -22,3 +21,5 @@ data/
 *.fls
 *.fdb_latexmk
 *.synctex.gz
+
+/report
